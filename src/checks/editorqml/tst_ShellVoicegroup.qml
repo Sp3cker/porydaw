@@ -528,4 +528,93 @@ ShellVoicegroupSupport {
         }, 5000, "the reloaded dock presents fixture bass instead of the old loop voice")
     }
 
+    function test_zzzzzImportVoicegroupCopiesWithoutAssigning() {
+        const controller = app.voiceListController()
+        const originalBank = controller.bankLoadName
+        const originalAssignment = controller.selectorText
+        mouseClick(findChild(panel, "vgNewVoicegroupButton"))
+        const loader = findChild(panel, "voicegroupNewDialogLoader")
+        tryVerify(function() { return loader.item && loader.item.opened })
+        const importButton = findChild(loader.item, "voicegroupImportButton")
+        const picker = findChild(loader.item, "voicegroupImportPicker")
+        verify(!!importButton, "Object exists")
+        verify(!!picker, "Object exists")
+        const root = bootstrap.projectRoot
+        const source = root + "/data/external_voicegroup.s"
+        const target = root + "/sound/voicegroups/fixture_imported.inc"
+        picker.currentFolder = "file://" + root + "/data"
+        mouseClick(importButton)
+        tryCompare(picker, "visible", true)
+        const files = findChild(panel.Window.window, "fileDialogListView")
+        verify(!!files, "Object exists")
+        let row = null
+        tryVerify(function() {
+            for (let i = 0; i < files.count; ++i) {
+                const item = files.itemAtIndex(i)
+                if (item && item.fileName === "external_voicegroup.s") {
+                    row = item
+                    return true
+                }
+            }
+            return false
+        })
+        mouseDoubleClickSequence(row, row.width / 2, row.height / 2, Qt.LeftButton)
+        verify(waitForNative(function() {
+            return shellPresenter.statusText === "Imported sound/voicegroups/fixture_imported.inc."
+        }, 5000), shellPresenter.statusText)
+        tryCompare(loader, "item", null)
+        compare(fileProbe.fileFingerprint(target), fileProbe.fileFingerprint(source))
+        compare(controller.bankLoadName, originalBank)
+        compare(controller.selectorText, originalAssignment)
+
+        mouseClick(findChild(panel, "voicegroupDropdownButton"))
+        const choices = findChild(panel, "voicegroupChoicesList")
+        controller.filterVoicegroupChoices("fixture_imported")
+        tryVerify(function() {
+            const option = choices.itemAtIndex(0)
+            return option && option.text === "fixture_imported"
+        })
+        mouseClick(choices.itemAtIndex(0))
+        verify(waitForNative(function() { return controller.bankLoadName === "fixture_imported" }, 10000),
+               "the import is available for an explicit song assignment")
+        app.setEditingVoicegroup(false)
+        app.requestUndo()
+        verify(waitForNative(function() { return controller.bankLoadName === originalBank }, 10000),
+               "undo restores the assignment without undoing the import")
+        compare(fileProbe.fileFingerprint(target), fileProbe.fileFingerprint(source))
+    }
+
+    function test_fileNewVoicegroupOpensSharedDialog() {
+        const shell = createFullShell()
+        const session = shell.shellPresenter.session
+        const file = findChild(shell, "shellFileMenu")
+        const action = findChild(file, "shellAction_file.new_voicegroup")
+        const dock = findChild(shell, "voicegroupPanel")
+        verify(!!file && !!action && !!dock, "Object exists")
+        const header = findChild(dock, "vgNewVoicegroupButton")
+        const loader = findChild(dock, "voicegroupNewDialogLoader")
+        verify(!!header && !!loader, "Object exists")
+        compare(action.text, "New Voicegroup...")
+        compare(action.enabled, false)
+
+        session.openProject(bootstrap.projectRoot)
+        verify(waitForNative(function() { return session.projectOpen }, 30000))
+        compare(action.enabled, false)
+        session.openSong("mus_route101")
+        verify(waitForNative(function() { return session.songOpen && header.enabled }, 30000))
+        file.open()
+        tryCompare(file, "opened", true)
+        tryCompare(action, "enabled", true)
+        mouseClick(action)
+        tryVerify(function() { return loader.item && loader.item.opened })
+        verify(!!findChild(loader.item, "voicegroupImportButton"), "Object exists")
+        mouseClick(loader.item.footer.standardButton(Dialog.Cancel))
+        tryCompare(loader, "item", null)
+
+        mouseClick(header)
+        tryVerify(function() { return loader.item && loader.item.opened })
+        mouseClick(loader.item.footer.standardButton(Dialog.Cancel))
+        tryCompare(loader, "item", null)
+    }
+
 }

@@ -343,6 +343,7 @@ enum ShellQmlRegistry {
                 fixtureFiles: songs("mus_route101", "mus_route102") + [
                     "asm/macros/synth_test.inc", "data/sound_data.s",
                     "sound/voicegroups/fixture_alt.inc",
+                    "sound/voice_groups.inc", "data/external_voicegroup.s",
                 ]),
             Entry(
                 name: "shell-export-options", inputFileName: "tst_ShellExport.qml",

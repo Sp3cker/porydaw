@@ -99,6 +99,20 @@ extension ProjectService {
         }
     }
 
+    /// Imports a standalone file into the project without changing a song's voicegroup.
+    /// - Returns: The new project-relative include path.
+    public func importVoicegroup(source: URL) async throws -> String {
+        let store = try requireStore()
+        do {
+            let path = try VoicegroupSource.importVoicegroup(projectRoot: projectRoot, source: source)
+            try await store.refreshVoicegroupLocations()
+            guard !closed, self.store === store else { throw ProjectServiceError.serviceClosed }
+            return path
+        } catch {
+            throw projectFailure(error)
+        }
+    }
+
     public nonisolated static func isValidVoicegroupName(name: String) -> Bool {
         name.range(of: #"^[A-Za-z][A-Za-z0-9_]*$"#, options: .regularExpression) != nil
     }

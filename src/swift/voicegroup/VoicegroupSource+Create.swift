@@ -62,42 +62,96 @@ extension VoicegroupSource {
         }
     }
 
-    /// Inserts the hub include after the last `.include`, preserving indent,
-    /// CRLF and the trailing newline. A missing hub is a success no-op.
+    /// Inserts a created voicegroup after the last include. A missing hub is a success no-op.
     public static func appendIncludeLine(projectRoot: String, name: String) throws {
         let hub = projectRoot + "/sound/voice_groups.inc"
         guard ProjectFileStore.exists(hub) else { return }
-        let content: Data
-        do {
-            content = try ProjectFileStore.read(hub)
-        } catch {
-            throw VoicegroupCreateError(message: "Cannot read \(hub)")
+        try registerVoicegroup(name: name, in: hub, beforeVoicegroups: false)
+    }
+
+    /// Copies one standalone assembly voicegroup and registers it without rewriting its bytes.
+    /// - Returns: The new project-relative include path.
+    public static func importVoicegroup(projectRoot: String, source: URL) throws -> String {
+        guard source.isFileURL, ["inc", "s"].contains(source.pathExtension.lowercased()) else {
+            throw VoicegroupCreateError(message: "Choose a voicegroup .inc or .s file.")
         }
+        let bytes: [UInt8]
+        do {
+            bytes = try VoicegroupText.read(source.path)
+        } catch {
+            throw VoicegroupCreateError(message: "Cannot read \(source.path).")
+        }
+        let groups = declarations(in: bytes).filter { $0.symbol.hasPrefix("voicegroup") }
+        guard groups.count == 1, let symbol = groups.first?.symbol,
+            symbol.utf8.allSatisfy(AsmLine.isWord),
+            symbol.utf8.count < 256
+        else {
+            throw VoicegroupCreateError(message: "The file must declare one standalone voicegroup.")
+        }
+        let arg = String(symbol.dropFirst("voicegroup".count))
+        let name = String(arg.drop(while: { $0 == "_" }))
+        guard !name.isEmpty else {
+            throw VoicegroupCreateError(message: "The voicegroup declaration has no name.")
+        }
+        let dir = projectRoot + "/sound/voicegroups"
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw VoicegroupCreateError(message: "sound/voicegroups/ does not exist in this project.")
+        }
+        let target = dir + "/" + name + ".inc"
+        let locator = VoicegroupLocator(layout: ProjectLayout(projectRoot: projectRoot))
+        guard !ProjectFileStore.exists(target), !catalogScan(projectRoot).groupArgs.contains(arg),
+            locator.locate(voicegroupArg: arg) == nil
+        else {
+            throw VoicegroupCreateError(message: "A voicegroup named \(name) already exists.")
+        }
+        let hubs = [projectRoot + "/sound/voice_groups.inc", projectRoot + "/sound/voicegroups.inc"]
+        guard let hub = hubs.first(where: ProjectFileStore.exists) else {
+            throw VoicegroupCreateError(
+                message: "No voicegroup include index exists in this project's sound directory.")
+        }
+        let temporary = dir + "/." + UUID().uuidString + ".tmp"
+        defer { try? ProjectFileStore.remove(temporary) }
+        try ProjectFileStore.writeAtomic(temporary, data: Data(bytes))
+        try ProjectFileStore.move(from: temporary, to: target)
+        do {
+            try registerVoicegroup(name: name, in: hub, beforeVoicegroups: true)
+        } catch {
+            try ProjectFileStore.remove(target)
+            throw error
+        }
+        return "sound/voicegroups/\(name).inc"
+    }
+
+    private static func registerVoicegroup(name: String, in hub: String, beforeVoicegroups: Bool) throws {
+        let path = URL(filePath: hub).resolvingSymlinksInPath().path
+        let content = try ProjectFileStore.read(path)
         let split = ProjectFileStore.splitLines(content)
         var lines = split.lines
-        var lastInclude = -1
-        var indent = Data()
+        let include = "\"sound/voicegroups/\(name).inc\""
+        var firstVoicegroup: Int?
+        var lastInclude: Int?
         for (index, raw) in lines.enumerated() {
             let text = String(decoding: raw.last == 13 ? raw.dropLast() : raw[...], as: UTF8.self)
                 .trimmingCharacters(in: .whitespaces)
             guard text.hasPrefix(".include") else { continue }
+            let arguments = text.dropFirst(".include".count)
+            guard arguments.first?.isWhitespace == true else { continue }
+            let included = arguments.drop(while: \.isWhitespace)
+            if included.hasPrefix(include) { return }
+            if firstVoicegroup == nil, included.hasPrefix("\"sound/voicegroups/") {
+                firstVoicegroup = index
+            }
             lastInclude = index
-            indent = leadingWhitespace(raw)
         }
-        var newLine = indent + Data(".include \"sound/voicegroups/\(name).inc\"".utf8)
+        // Inserting before existing banks preserves their include-to-include continuation.
+        let before = beforeVoicegroups ? firstVoicegroup : nil
+        let indent = (before ?? lastInclude).map { leadingWhitespace(lines[$0]) } ?? Data()
+        var newLine = indent + Data(".include \(include)".utf8)
         if split.crlf { newLine.append(13) }
-        lines.insert(newLine, at: lastInclude < 0 ? lines.count : lastInclude + 1)
-        var joined = Data()
-        for (index, line) in lines.enumerated() {
-            if index > 0 { joined.append(10) }
-            joined += line
-        }
-        if split.endsWithNewline, !lines.isEmpty { joined.append(10) }
-        do {
-            try ProjectFileStore.write(hub, data: joined)
-        } catch {
-            throw VoicegroupCreateError(message: "Cannot write \(hub)")
-        }
+        lines.insert(newLine, at: before ?? lastInclude.map { $0 + 1 } ?? lines.count)
+        try ProjectFileStore.writeAtomic(
+            path, data: ProjectFileStore.joinLines(lines, endsWithNewline: split.endsWithNewline))
     }
 }
 

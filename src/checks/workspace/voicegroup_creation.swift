@@ -148,6 +148,7 @@ internal func runVoicegroupCreationChecks(_ report: CheckReport, fixtureRoot: St
     report.expect(
         argsAfterCollision == argsBeforeCollision, cppID: collisionID,
         message: "the refusal leaves the voicegroup catalog unchanged")
+    runVoicegroupImportChecks(report, fixtureRoot: fixtureRoot)
 }
 
 private func creationLoad(root: String, name: String) -> UnsafeMutablePointer<LoadedVoiceGroup>? {
@@ -179,4 +180,78 @@ private func creationSameTone(_ actual: ToneData, _ expected: ToneData) -> Bool 
 
 private func creationLineCount(_ bytes: Data) -> Int {
     bytes.split(separator: 10, omittingEmptySubsequences: false).count
+}
+
+@MainActor
+private func runVoicegroupImportChecks(_ report: CheckReport, fixtureRoot: String) {
+    let id = "swiftcore/VoicegroupImport"
+    let project = stageTestProject(in: fixtureRoot, projectName: "swiftcore-voicegroup-import")
+    let source = URL(filePath: fixtureRoot + "/external voicegroup.s")
+    let sourceBytes = Data(
+        "@ original comment\r\nvoice_group imported_bank, 36\r\n\tvoice_noise 60, 0, 1, 2, 2, 10, 3".utf8)
+    let target = project + "/sound/voicegroups/imported_bank.inc"
+    let hub = project + "/sound/voicegroups.inc"
+    let hubBefore = "\t.include \"asm/macros/m4a.inc\"\r\n\t.include \"sound/voicegroups/test_vg.inc\""
+    let service = ProjectService()
+    do {
+        try sourceBytes.write(to: source)
+        try ProjectFileStore.remove(project + "/sound/voice_groups.inc")
+        try ProjectFileStore.write(hub, data: Data(hubBefore.utf8))
+        try runBlocking { try await service.open(root: project) }
+        let relativePath = try runBlocking { try await service.importVoicegroup(source: source) }
+        let copied = try ProjectFileStore.read(target)
+        let original = try Data(contentsOf: source)
+        report.expect(
+            relativePath == "sound/voicegroups/imported_bank.inc" && copied == sourceBytes && original == sourceBytes,
+            cppID: id, message: "a differently named external .s is copied byte-for-byte under its declared name")
+        let registered = try ProjectFileStore.read(hub)
+        let expectedHub = """
+            \t.include "asm/macros/m4a.inc"\r
+            \t.include "sound/voicegroups/imported_bank.inc"\r
+            \t.include "sound/voicegroups/test_vg.inc"
+            """
+        report.expect(
+            registered == Data(expectedHub.utf8), cppID: id,
+            message: "the alternate index preserves CRLF, setup includes, and existing bank order")
+        let args = try runBlocking { try await service.voicegroupArgs() }
+        let bank = try runBlocking { try await service.loadBank(voicegroupArg: "_imported_bank") }
+        report.expect(
+            args.contains("_imported_bank") && bank.loadName == "imported_bank"
+                && bank.slots[0].voice == nil && bank.slots[36].voice?.macro == BankVoiceMacro.noise,
+            cppID: id, message: "the imported bank is selectable immediately and retains its starting program")
+
+        for (invalidBytes, expectedMessage) in [
+            (sourceBytes, "already exists"),
+            (sourceBytes + Data("\nvoice_group another_bank\n".utf8), "one standalone voicegroup"),
+            (Data("voicegroup_first_bank::\n".utf8) + sourceBytes, "one standalone voicegroup"),
+        ] {
+            try invalidBytes.write(to: source)
+            do {
+                _ = try runBlocking { try await service.importVoicegroup(source: source) }
+                report.fail(id, "import accepted a collision or a multi-bank file")
+            } catch ProjectServiceError.operationFailed(let message) {
+                report.expect(message.contains(expectedMessage), cppID: id, message: "refusal identifies its cause")
+            }
+            let after = try runBlocking { try await service.voicegroupArgs() }
+            let preservedTarget = try ProjectFileStore.read(target)
+            let preservedHub = try ProjectFileStore.read(hub)
+            report.expect(
+                after == args && preservedTarget == sourceBytes && preservedHub == registered,
+                cppID: id, message: "a refusal leaves the existing bank, include index, and catalog unchanged")
+        }
+
+        try ProjectFileStore.remove(hub)
+        try ProjectFileStore.mkpath(hub)
+        try Data("voicegroup_failed_registration::\n".utf8).write(to: source)
+        do {
+            _ = try runBlocking { try await service.importVoicegroup(source: source) }
+            report.fail(id, "import accepted a directory as its include index")
+        } catch ProjectServiceError.operationFailed {
+            report.expect(
+                !ProjectFileStore.exists(project + "/sound/voicegroups/failed_registration.inc"), cppID: id,
+                message: "a failed index update removes the copied bank")
+        }
+    } catch {
+        report.fail(id, "voicegroup import scenario failed: \(error)")
+    }
 }

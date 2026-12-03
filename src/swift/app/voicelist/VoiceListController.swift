@@ -121,6 +121,7 @@ public final class VoiceListController: QmlUncreatable {
     /// changed) and the bank needs a reload to audition.
     @QtIgnored public var onVoiceEditRequested: ((_ slot: Int, _ voice: BankVoice, _ structural: Bool) -> Void)?
     @QtIgnored public var onNewVoicegroupRequested: (() -> Void)?
+    @QtIgnored var onVoicegroupImportRequested: ((URL) -> Void)?
     @QtIgnored public var onSaveRequested: (() -> Void)?
     /// "New sample…" beside the sample picker: create a sample and point
     /// this slot's voice at it; the owner runs the dialog and applies the
@@ -455,6 +456,16 @@ public final class VoiceListController: QmlUncreatable {
 
     public func requestNewVoicegroup() {
         onNewVoicegroupRequested?()
+    }
+
+    public func importVoicegroupFile(fileURL: String) {
+        guard newVoicegroupPrompt else { return }
+        guard let source = URL(string: fileURL), source.isFileURL else {
+            onNewVoicegroupFailed?("Choose a local voicegroup file.")
+            return
+        }
+        cancelNewVoicegroup()
+        onVoicegroupImportRequested?(source)
     }
 
     // MARK: New voicegroup

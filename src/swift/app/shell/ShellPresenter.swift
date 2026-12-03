@@ -192,6 +192,7 @@ public final class ShellPresenter: QmlInstantiableStatus {
         case "songs.find": session.songDockController().presenter.focusSearch()
         case "file.new_song": session.songDockController().newSongController().requestNewSong()
         case "file.import_midi": session.songDockController().midiImportController().requestImport()
+        case "file.new_voicegroup": session.voiceList.requestNewVoicegroup()
         case "tools.import_sample": session.sampleStudio().requestImport(slot: -1)
         case "tools.split_studio": session.kitStudio().requestOpen()
         case "file.save": session.requestSave()

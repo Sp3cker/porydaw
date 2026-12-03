@@ -23,6 +23,7 @@ extension ShellPresenter {
         case "songs.find": return session.projectOpen && workspaceLoaded
         case "file.new_song": return session.projectOpen
         case "file.import_midi": return session.projectOpen
+        case "file.new_voicegroup": return session.voiceList.selectorEnabled
         case "tools.import_sample": return session.projectOpen && !session.sampleStudio().editorOpen
         case "tools.split_studio": return session.projectOpen
         case "file.save":

@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Dialogs as NativeDialogs
 import PorydawStyle
 import QtQuick.Layouts
 import Porydaw.Ui
@@ -52,6 +53,14 @@ Dialog {
         property: "enabled"
         value: dialog.canCreate()
     }
+    NativeDialogs.FileDialog {
+        id: importPicker
+        objectName: "voicegroupImportPicker"
+        title: qsTr("Import Voicegroup File")
+        nameFilters: [qsTr("Voicegroup files (*.inc *.s *.S)")]
+        fileMode: NativeDialogs.FileDialog.OpenFile
+        onAccepted: dialog.controller.importVoicegroupFile(importPicker.selectedFile)
+    }
     contentItem: ColumnLayout {
         spacing: dialog.layoutSpaces.four
         Label {
@@ -86,6 +95,13 @@ Dialog {
                    qsTr("Empty (dummy template)")]
                 : [qsTr("Empty (dummy template)")]
             model: sourceCombo.choices
+        }
+        Button {
+            objectName: "voicegroupImportButton"
+            text: qsTr("Import Voicegroup File…")
+            ToolTip.text: qsTr("Copies only the voicegroup file, not its samples or other assets.")
+            ToolTip.visible: hovered
+            onClicked: importPicker.open()
         }
     }
 }
