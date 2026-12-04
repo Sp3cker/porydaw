@@ -40,7 +40,6 @@ private enum CatalogLines {
     static let incbinDirective = Array(".incbin".utf8)
     static let macroDirective = Array(".macro".utf8)
     static let synthMacroPrefix = Array("set_synth_".utf8)
-    static let voiceGroup = Array("voice_group".utf8)
     static let voicegroupPrefix = Array("voicegroup".utf8)
     static let keysplit = Array(VoiceMacroSpec.forMacro(.keysplit).word.utf8)
     static let drumkit = Array(VoiceMacroSpec.forMacro(.keysplitAll).word.utf8)
@@ -188,14 +187,16 @@ private enum CatalogLines {
                 while end < bytes.count && bytes[end] != 10 { end += 1 }
                 let raw = bytes[start..<end]
                 start = end + 1
+                let text = raw[VoicegroupSource.contentBounds(raw)]
+                if let header = VoicegroupSource.header(in: text) {
+                    let name = header.name
+                    if !name.isEmpty { groups.insert("voicegroup_" + AsmLine.text(name)) }
+                    continue
+                }
                 var cursor = AsmLine(raw)
                 cursor.skipSpaces()
                 if let head = cursor.word() {
-                    if AsmLine.equals(head, voiceGroup) {
-                        if cursor.skipSpaces(), let name = cursor.word() {
-                            groups.insert("voicegroup_" + AsmLine.text(name))
-                        }
-                    } else if head.count > voicegroupPrefix.count, AsmLine.hasPrefix(head, voicegroupPrefix),
+                    if head.count > voicegroupPrefix.count, AsmLine.hasPrefix(head, voicegroupPrefix),
                         cursor.consume(doubleColon)
                     {
                         groups.insert(AsmLine.text(head))

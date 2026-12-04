@@ -128,25 +128,6 @@ extension ApplicationSession {
         voiceList.onNewVoicegroupRequested = { [weak self] in
             self?.voiceList.presentNewVoicegroup()
         }
-        voiceList.onVoicegroupImportRequested = { [weak self] (source: URL) in
-            guard let self, let service = self.catalogService else { return }
-            Task { [weak self] in
-                do {
-                    let path = try await service.importVoicegroup(source: source)
-                    guard let self, self.catalogService === service, !self.isDisposed else { return }
-                    guard await self.refreshVoicegroupCatalog(), self.catalogService === service, !self.isDisposed
-                    else { return }
-                    self.publishStatusMessage(message: "Imported \(path).")
-                } catch {
-                    guard let self, self.catalogService === service, !self.isDisposed else { return }
-                    if case ProjectServiceError.operationFailed(let message) = error {
-                        self.publishLastSaveError(message)
-                    } else {
-                        self.publishLastSaveError(String(describing: error))
-                    }
-                }
-            }
-        }
         voiceList.onNewVoicegroupFailed = { [weak self] message in
             self?.publishLastSaveError(message)
         }

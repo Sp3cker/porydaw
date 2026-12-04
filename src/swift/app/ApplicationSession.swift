@@ -279,6 +279,9 @@ public final class ApplicationSession: QmlInstantiableStatus {
             self?.performEventListCommand(command: command)
         }
         connectVoiceAudition()
+        voiceList.onVoicegroupImportRequested = { [weak self] fileURL in
+            self?.requestVoicegroupImport(fileURL: fileURL)
+        }
         connectVoiceSamples()
         songTabs.attach(app: self)
         transportBar.attach(session: self)
@@ -407,8 +410,10 @@ public final class ApplicationSession: QmlInstantiableStatus {
     }
 
     @QtIgnored
-    func recordCreatedSubgroup(symbol: String) {
-        splitStudioCreatedAssets[projectRoot, default: SplitStudioCreatedAssets()].groups.insert(symbol)
+    func commitSplitStudioVoicegroup(name: String, projectRoot: String, service: ProjectService) async throws {
+        try await service.createVoicegroup(name: name, copyFromFile: "", copySectionLabel: "")
+        // Disk commits belong to the captured project even if the studio closes during the write.
+        splitStudioCreatedAssets[projectRoot, default: SplitStudioCreatedAssets()].groups.insert("voicegroup_" + name)
     }
 
     /// Returns session-created samples with no current voicegroup references.

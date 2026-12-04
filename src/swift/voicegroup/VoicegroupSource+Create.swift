@@ -1,31 +1,64 @@
 import Foundation
 
-/// Refusal from the per-file voicegroup writer. Refusal paths write nothing.
+/// A voicegroup source, registration, or rollback failure.
 public struct VoicegroupCreateError: Error, LocalizedError {
     let message: String
 
     public var errorDescription: String? { message }
 }
 
+
 extension VoicegroupSource {
-    /// Writes `sound/voicegroups/<name>.inc`, copying the source file's voice
-    /// lines or the 128-line dummy template, in the siblings' header style.
+    private static let bankDirectory = "sound/voicegroups/"
+
+    private static func bankBasename(_ argument: String) -> String {
+        String(argument.drop(while: { $0 == "_" }))
+    }
+
+    private static func existingBankArguments(checking symbols: Set<String>, projectRoot: String) throws -> [String] {
+        let arguments = catalogScan(projectRoot).groupArgs
+        for argument in arguments {
+            let symbol = "voicegroup" + argument
+            if symbols.contains(symbol) {
+                throw VoicegroupCreateError(message: "\(symbol) already exists.")
+            }
+        }
+        return arguments
+    }
+
+    /// Whether a name can safely form a new voicegroup symbol and standalone file name.
+    public static func isValidVoicegroupName(name: String) -> Bool {
+        guard let first = name.utf8.first, (65...90).contains(first) || (97...122).contains(first) else { return false }
+        return name.utf8.count < 245 && name.utf8.allSatisfy(AsmLine.isWord)
+    }
+
+    /// Creates and registers `sound/voicegroups/<name>.inc`, copying source voices or using the blank template.
     public static func createVoicegroup(
         projectRoot: String, name: String,
         copyFromFile: String, copySectionLabel: String
     ) throws {
-        let dir = projectRoot + "/sound/voicegroups"
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: dir, isDirectory: &isDir),
-            isDir.boolValue
-        else {
-            throw VoicegroupCreateError(message: "sound/voicegroups/ does not exist in this project.")
+        guard isValidVoicegroupName(name: name) else {
+            throw VoicegroupCreateError(message: "Invalid voicegroup name: \(name).")
         }
-        let target = dir + "/" + name + ".inc"
-        guard !ProjectFileStore.exists(target) else {
-            throw VoicegroupCreateError(message: "\(target) already exists.")
+        let relative = bankDirectory + name + ".inc"
+        let registration = VoicegroupRegistration(projectRoot: projectRoot)
+        let target = try registration.targetPath(relative, creating: true)
+        let argument = "_" + name
+        let symbols: Set<String> = ["voicegroup" + argument]
+        let arguments = try existingBankArguments(checking: symbols, projectRoot: projectRoot)
+        let locator = VoicegroupLocator(layout: ProjectLayout(projectRoot: projectRoot))
+        if arguments.contains(where: { bankBasename($0) == name }) || locator.locate(voicegroupArg: argument) != nil {
+            throw VoicegroupCreateError(message: "\(name) already exists as a voicegroup file or alias.")
         }
-        let style = siblingHeaderStyle(dir: dir)
+        let plan = try registration.prepare(relative, checking: symbols)
+        let style: (labelStyle: Bool, alignBeforeLabel: Bool, crlf: Bool)
+        switch plan.syntax {
+        case .legacyLabel(let crlf):
+            style = (true, true, crlf)
+        case .matchSiblings:
+            let dir = URL(filePath: target).deletingLastPathComponent().path
+            style = siblingHeaderStyle(dir: dir)
+        }
         let body: [Data]
         if copyFromFile.isEmpty {
             body = [Data](repeating: Data(kitBlankChildLine.utf8), count: 128)
@@ -55,103 +88,86 @@ extension VoicegroupSource {
             out += line
             out += eol
         }
-        do {
-            try ProjectFileStore.write(target, data: out)
-        } catch {
-            throw VoicegroupCreateError(message: "Cannot write \(target)")
+        try registration.checkDependencies(.init(path: target, bytes: [UInt8](out)))
+        try registration.publishBank(out, to: target, registration: plan.edit)
+    }
+
+    /// Registers a pre-existing standalone source without rewriting the bank file.
+    public static func registerVoicegroup(projectRoot: String, name: String) throws {
+        guard isValidVoicegroupName(name: name) else {
+            throw VoicegroupCreateError(message: "Invalid voicegroup name: \(name).")
         }
+        let relative = bankDirectory + name + ".inc"
+        let registration = VoicegroupRegistration(projectRoot: projectRoot)
+        let target = try registration.targetPath(relative, creating: false)
+        guard NativeFileSystem.kind(target) == .regular else {
+            throw ProjectFileStoreError.cannotRead(path: target)
+        }
+        let bytes = try VoicegroupText.read(target)
+        let declarations = try importDeclarations(in: bytes)
+        guard declarations.count == 1, declarations.first?.symbol == "voicegroup_" + name else {
+            throw VoicegroupCreateError(message: "\(target) must declare the standalone voicegroup \(name).")
+        }
+        try registration.checkDependencies(.init(path: target, bytes: bytes))
+        try registration.prepare(relative).edit.publish()
     }
 
-    /// Inserts a created voicegroup after the last include. A missing hub is a success no-op.
-    public static func appendIncludeLine(projectRoot: String, name: String) throws {
-        let hub = projectRoot + "/sound/voice_groups.inc"
-        guard ProjectFileStore.exists(hub) else { return }
-        try registerVoicegroup(name: name, in: hub, beforeVoicegroups: false)
+    /// Removes assembly registrations before deleting a per-file voicegroup source.
+    public static func removeRegisteredVoicegroup(projectRoot: String, name: String) throws {
+        guard !name.isEmpty, name.utf8.allSatisfy(AsmLine.isWord) else {
+            throw VoicegroupCreateError(message: "Invalid voicegroup name: \(name).")
+        }
+        try VoicegroupRegistration(projectRoot: projectRoot).remove(bankDirectory + name + ".inc")
     }
 
-    /// Copies one standalone assembly voicegroup and registers it without rewriting its bytes.
+    /// Copies an assembly voicegroup source byte-for-byte and registers it once.
     /// - Returns: The new project-relative include path.
     public static func importVoicegroup(projectRoot: String, source: URL) throws -> String {
         guard source.isFileURL, ["inc", "s"].contains(source.pathExtension.lowercased()) else {
             throw VoicegroupCreateError(message: "Choose a voicegroup .inc or .s file.")
         }
-        let bytes: [UInt8]
-        do {
-            bytes = try VoicegroupText.read(source.path)
-        } catch {
-            throw VoicegroupCreateError(message: "Cannot read \(source.path).")
+        guard NativeFileSystem.kind(source.path) == .regular else {
+            throw ProjectFileStoreError.cannotRead(path: source.path)
         }
-        let groups = declarations(in: bytes).filter { $0.symbol.hasPrefix("voicegroup") }
-        guard groups.count == 1, let symbol = groups.first?.symbol,
-            symbol.utf8.allSatisfy(AsmLine.isWord),
-            symbol.utf8.count < 256
-        else {
-            throw VoicegroupCreateError(message: "The file must declare one standalone voicegroup.")
+        let bytes = try VoicegroupText.read(source.path)
+        let groups = try importDeclarations(in: bytes)
+        guard !groups.isEmpty else {
+            throw VoicegroupCreateError(message: "The file must declare a voicegroup.")
         }
-        let arg = String(symbol.dropFirst("voicegroup".count))
-        let name = String(arg.drop(while: { $0 == "_" }))
-        guard !name.isEmpty else {
-            throw VoicegroupCreateError(message: "The voicegroup declaration has no name.")
+        let symbols = Set(groups.map(\.symbol))
+        let existingArguments = try existingBankArguments(checking: symbols, projectRoot: projectRoot)
+        let filename: String
+        if groups.count == 1, let group = groups.first {
+            let argument = String(group.symbol.dropFirst("voicegroup".count))
+            let base = bankBasename(argument)
+            guard !base.isEmpty else { throw VoicegroupCreateError(message: "The voicegroup declaration has no name.") }
+            let locator = VoicegroupLocator(layout: ProjectLayout(projectRoot: projectRoot))
+            let existing = locator.locate(voicegroupArg: argument)
+            if let existing {
+                let declarations = try VoicegroupText.read(existing.filePath)
+                if declarationLabels(in: declarations).contains(group.symbol) {
+                    throw VoicegroupCreateError(message: "\(group.symbol) already exists.")
+                }
+            }
+            let shadowsExisting = existing != nil || existingArguments.contains { bankBasename($0) == base }
+            filename = shadowsExisting ? importedFilename(source) : base
+        } else {
+            filename = importedFilename(source)
         }
-        let dir = projectRoot + "/sound/voicegroups"
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: dir, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw VoicegroupCreateError(message: "sound/voicegroups/ does not exist in this project.")
-        }
-        let target = dir + "/" + name + ".inc"
-        let locator = VoicegroupLocator(layout: ProjectLayout(projectRoot: projectRoot))
-        guard !ProjectFileStore.exists(target), !catalogScan(projectRoot).groupArgs.contains(arg),
-            locator.locate(voicegroupArg: arg) == nil
-        else {
-            throw VoicegroupCreateError(message: "A voicegroup named \(name) already exists.")
-        }
-        let hubs = [projectRoot + "/sound/voice_groups.inc", projectRoot + "/sound/voicegroups.inc"]
-        guard let hub = hubs.first(where: ProjectFileStore.exists) else {
-            throw VoicegroupCreateError(
-                message: "No voicegroup include index exists in this project's sound directory.")
-        }
-        let temporary = dir + "/." + UUID().uuidString + ".tmp"
-        defer { try? ProjectFileStore.remove(temporary) }
-        try ProjectFileStore.writeAtomic(temporary, data: Data(bytes))
-        try ProjectFileStore.move(from: temporary, to: target)
-        do {
-            try registerVoicegroup(name: name, in: hub, beforeVoicegroups: true)
-        } catch {
-            try ProjectFileStore.remove(target)
-            throw error
-        }
-        return "sound/voicegroups/\(name).inc"
+        let relative = bankDirectory + filename + ".inc"
+        let registration = VoicegroupRegistration(projectRoot: projectRoot)
+        let assembly = VoicegroupRegistration.Assembly(path: source.path, bytes: bytes)
+        try registration.checkDependencies(assembly)
+        let target = try registration.targetPath(relative, creating: true)
+        let plan = try registration.prepare(relative, checking: symbols, includes: assembly.includes.values.sorted())
+        try registration.publishBank(Data(bytes), to: target, registration: plan.edit)
+        return relative
     }
 
-    private static func registerVoicegroup(name: String, in hub: String, beforeVoicegroups: Bool) throws {
-        let path = URL(filePath: hub).resolvingSymlinksInPath().path
-        let content = try ProjectFileStore.read(path)
-        let split = ProjectFileStore.splitLines(content)
-        var lines = split.lines
-        let include = "\"sound/voicegroups/\(name).inc\""
-        var firstVoicegroup: Int?
-        var lastInclude: Int?
-        for (index, raw) in lines.enumerated() {
-            let text = String(decoding: raw.last == 13 ? raw.dropLast() : raw[...], as: UTF8.self)
-                .trimmingCharacters(in: .whitespaces)
-            guard text.hasPrefix(".include") else { continue }
-            let arguments = text.dropFirst(".include".count)
-            guard arguments.first?.isWhitespace == true else { continue }
-            let included = arguments.drop(while: \.isWhitespace)
-            if included.hasPrefix(include) { return }
-            if firstVoicegroup == nil, included.hasPrefix("\"sound/voicegroups/") {
-                firstVoicegroup = index
-            }
-            lastInclude = index
-        }
-        // Inserting before existing banks preserves their include-to-include continuation.
-        let before = beforeVoicegroups ? firstVoicegroup : nil
-        let indent = (before ?? lastInclude).map { leadingWhitespace(lines[$0]) } ?? Data()
-        var newLine = indent + Data(".include \(include)".utf8)
-        if split.crlf { newLine.append(13) }
-        lines.insert(newLine, at: before ?? lastInclude.map { $0 + 1 } ?? lines.count)
-        try ProjectFileStore.writeAtomic(
-            path, data: ProjectFileStore.joinLines(lines, endsWithNewline: split.endsWithNewline))
+    private static func importedFilename(_ source: URL) -> String {
+        let stem = source.deletingPathExtension().lastPathComponent.utf8.prefix(220)
+        // A hyphen keeps this file out of the legacy filename probes.
+        return "import-" + String(decoding: stem.map { AsmLine.isWord($0) ? $0 : 95 }, as: UTF8.self)
     }
 }
 
@@ -160,22 +176,21 @@ fileprivate func siblingHeaderStyle(dir: String) -> (labelStyle: Bool, alignBefo
     guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
         return (false, false, false)
     }
-    let siblings = entries.filter { $0.hasSuffix(".inc") }.sorted()
+    let siblings = entries.filter { $0.hasSuffix(".inc") && !$0.hasPrefix("import-") }.sorted()
     guard let first = siblings.first,
-        let bytes = try? ProjectFileStore.read(dir + "/" + first)
+        let bytes = try? VoicegroupText.read(dir + "/" + first)
     else {
         return (false, false, false)
     }
-    let crlf = bytes.range(of: Data([13, 10])) != nil
+    let crlf = bytes.indices.dropFirst().contains { bytes[$0 - 1] == 13 && bytes[$0] == 10 }
     var alignBeforeLabel = false
-    for raw in ProjectFileStore.splitLines(bytes).lines {
-        let text = String(decoding: raw.last == 13 ? raw.dropLast() : raw[...], as: UTF8.self)
-            .trimmingCharacters(in: .whitespaces)
-        if text.hasPrefix(".align") { alignBeforeLabel = true }
-        if text.range(of: #"^(voicegroup\w+)::"#, options: .regularExpression) != nil {
+    for raw in bytes.split(separator: 10) {
+        let text = raw[VoicegroupSource.contentBounds(raw)]
+        if text.starts(with: VoicegroupSource.alignPrefix) { alignBeforeLabel = true }
+        if let label = VoicegroupSource.sectionLabel(in: text), label.starts(with: "voicegroup".utf8) {
             return (true, alignBeforeLabel, crlf)
         }
-        if text.hasPrefix("voice_group ") { break }
+        if VoicegroupSource.header(in: text) != nil { break }
     }
     return (false, alignBeforeLabel, crlf)
 }
@@ -212,11 +227,3 @@ fileprivate func copiedVoicegroupLines(_ content: Data, copySectionLabel: String
     return body
 }
 
-/// Leading spaces and tabs of a raw line, mirroring the fork's leadingWs.
-fileprivate func leadingWhitespace(_ raw: Data) -> Data {
-    var end = raw.startIndex
-    while end < raw.endIndex, raw[end] == 32 || raw[end] == 9 {
-        end = raw.index(after: end)
-    }
-    return Data(raw[..<end])
-}

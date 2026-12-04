@@ -26,15 +26,7 @@ public final class VoicegroupLocator {
         let label = Array(("voicegroup" + argument).utf8)[...]
         if let found = probe(base: base, label: label, layout: layout) { return found }
         if let found = probe(base: base, label: label, layout: layout.ensuringDeepScan()) { return found }
-        // Hub indices may contain both includes and declarations, which native
-        // monolithic discovery excludes. Preserve the top-level source fallback.
-        for relative in ["sound/voice_groups.inc", "sound/voicegroups.inc"] {
-            let path = layout.projectRoot + "/" + relative
-            if declares(path, symbol: label, isLabel: true) {
-                return VoicegroupLocation(filePath: path, sectionLabel: String(decoding: label, as: UTF8.self))
-            }
-        }
-        return nil
+        return hubLabel(label)
     }
 
     public func locateKeysplitTarget(symbol: String) -> VoicegroupLocation? {
@@ -54,12 +46,10 @@ public final class VoicegroupLocator {
     }
 
     public func locateSubgroup(symbol: ArraySlice<UInt8>) -> VoicegroupLocation? {
-        if let cached = subgroups[SymbolKey(symbol)] { return cached }
-        let name = Self.matches(symbol, "voicegroup_") ? symbol[(symbol.startIndex + 11)...] : symbol
-        let found =
-            probe(base: name, label: name, layout: layout)
-            ?? probe(base: name, label: name, layout: layout.ensuringDeepScan())
-        subgroups[SymbolKey(symbol)] = .some(found)
+        let key = SymbolKey(symbol)
+        if let cached = subgroups[key] { return cached }
+        let found = probeSubgroup(symbol)
+        subgroups[key] = .some(found)
         return found
     }
 
@@ -79,6 +69,39 @@ public final class VoicegroupLocator {
         return next
     }
 
+    private func hubLabel(_ label: ArraySlice<UInt8>) -> VoicegroupLocation? {
+        // Hub indices may contain both includes and declarations, which native monolithic discovery excludes.
+        for relative in ["sound/voice_groups.inc", "sound/voicegroups.inc"] {
+            let path = layout.projectRoot + "/" + relative
+            if let found = declaredLocation(path, probe: .label(label)) { return found }
+        }
+        return nil
+    }
+
+    private func probeSubgroup(_ symbol: ArraySlice<UInt8>) -> VoicegroupLocation? {
+        let hasPrefix = Self.matches(symbol, "voicegroup_")
+        let name = hasPrefix ? symbol[(symbol.startIndex + 11)...] : symbol
+        let pairedLabel = hasPrefix ? symbol : nil
+        if let found = probe(base: name, label: name, layout: layout, pairedLabel: pairedLabel) { return found }
+        let deepLayout = layout.ensuringDeepScan()
+        if let found = probe(base: name, label: name, layout: deepLayout, pairedLabel: pairedLabel) { return found }
+        guard hasPrefix, symbol.count < 256 else { return nil }
+        return probeDeclarations(.label(symbol), layout: deepLayout) ?? hubLabel(symbol)
+    }
+
+    static func includePath(in raw: ArraySlice<UInt8>) -> String? {
+        let text = raw[VoicegroupSource.contentBounds(raw)]
+        guard matches(text, ".include") else { return nil }
+        var first = text.startIndex + 8
+        while first < text.endIndex && VoicegroupSource.isSpace(text[first]) { first += 1 }
+        guard first < text.endIndex && text[first] == 34 else { return nil }
+        first += 1
+        var quote = first
+        while quote < text.endIndex && text[quote] != 34 { quote += 1 }
+        guard quote < text.endIndex, (1...511).contains(quote - first) else { return nil }
+        return AsmLine.text(text[first..<quote]).replacingOccurrences(of: "\\", with: "/")
+    }
+
     private static func includeOrder(projectRoot: String) -> [Substring: String?] {
         var result: [Substring: String?] = [:]
         for relative in ["sound/voice_groups.inc", "sound/voicegroups.inc"] {
@@ -90,18 +113,7 @@ public final class VoicegroupLocator {
                 while end < bytes.count && bytes[end] != 10 { end += 1 }
                 let raw = bytes[start..<end]
                 start = end + 1
-                let text = raw[VoicegroupSource.contentBounds(raw)]
-                guard Self.matches(text, ".include") else { continue }
-                var first = text.startIndex + 8
-                while first < text.endIndex && VoicegroupSource.isSpace(text[first]) { first += 1 }
-                guard first < text.endIndex && text[first] == UInt8(34) else { continue }
-                first += 1
-                var quote = first
-                while quote < text.endIndex && text[quote] != 34 { quote += 1 }
-                guard quote < text.endIndex else { continue }
-                let included = text[first..<quote]
-                guard !included.isEmpty, included.count <= 511 else { continue }
-                let name = String(decoding: included, as: UTF8.self).replacingOccurrences(of: "\\", with: "/")
+                guard let name = includePath(in: raw) else { continue }
                 let path = projectRoot + "/" + name
                 if let previous, result[previous] == nil { result[previous] = .some(path) }
                 var basenameStart = 0
@@ -117,8 +129,10 @@ public final class VoicegroupLocator {
         return result
     }
 
-    private func probe(base: ArraySlice<UInt8>, label: ArraySlice<UInt8>, layout: ProjectLayout) -> VoicegroupLocation?
-    {
+    private func probe(
+        base: ArraySlice<UInt8>, label: ArraySlice<UInt8>, layout: ProjectLayout,
+        pairedLabel: ArraySlice<UInt8>? = nil
+    ) -> VoicegroupLocation? {
         for directory in layout.voicegroupDirectories {
             if let found = file(directory: directory, name: base) { return found }
         }
@@ -135,12 +149,28 @@ public final class VoicegroupLocator {
         for directory in layout.voicegroupDirectories {
             if let found = file(directory: directory, name: base, prefix: "vg_") { return found }
         }
-        if label.count < 256 {
-            for path in layout.monolithicFiles where declares(path, symbol: label, isLabel: true) {
-                return VoicegroupLocation(filePath: path, sectionLabel: String(decoding: label, as: UTF8.self))
+        guard !base.isEmpty, base.count < 256 else { return nil }
+        return probeDeclarations(.legacy(label: label, macro: base, pairedLabel: pairedLabel), layout: layout)
+    }
+
+    private enum DeclarationProbe {
+        case label(ArraySlice<UInt8>)
+        case legacy(label: ArraySlice<UInt8>, macro: ArraySlice<UInt8>, pairedLabel: ArraySlice<UInt8>?)
+
+        var label: ArraySlice<UInt8> {
+            switch self {
+            case .label(let label), .legacy(let label, _, _): label
             }
         }
-        guard !base.isEmpty, base.count < 256 else { return nil }
+    }
+
+    private func probeDeclarations(_ probe: DeclarationProbe, layout: ProjectLayout) -> VoicegroupLocation? {
+        let label = probe.label
+        if label.count < 256 {
+            for path in layout.monolithicFiles {
+                if let found = declaredLocation(path, probe: .label(label)) { return found }
+            }
+        }
         for directory in layout.voicegroupDirectories {
             for name in NativeFileSystem.names(directory, skippingDotFiles: false) {
                 let nameBytes = name.utf8
@@ -163,19 +193,26 @@ public final class VoicegroupLocator {
                 let path = directory + "/" + name
                 guard path.utf8.count < 512 else { continue }
                 guard let kind = NativeFileSystem.kind(path), kind != .directory else { continue }
-                if declares(path, symbol: base, isLabel: false) {
-                    return VoicegroupLocation(filePath: path, sectionLabel: "")
-                }
-                if declares(path, symbol: label, isLabel: true) {
-                    return VoicegroupLocation(filePath: path, sectionLabel: String(decoding: label, as: UTF8.self))
+                if let found = declaredLocation(path, probe: probe) {
+                    return found
                 }
             }
         }
         return nil
     }
 
-    private func declares(_ path: String, symbol: ArraySlice<UInt8>, isLabel: Bool) -> Bool {
-        guard let bytes = try? VoicegroupText.read(path) else { return false }
+    private static func matchesLabel(_ text: ArraySlice<UInt8>, _ label: ArraySlice<UInt8>) -> Bool {
+        let separator = text.startIndex + label.count
+        return text.count >= label.count + 2 && equalPrefix(text, label)
+            && text[separator] == 58 && text[separator + 1] == 58
+            && (separator + 2 == text.endIndex || VoicegroupSource.isSpace(text[separator + 2]))
+    }
+
+    private func declaredLocation(_ path: String, probe: DeclarationProbe) -> VoicegroupLocation? {
+        guard let bytes = try? VoicegroupText.read(path) else { return nil }
+        let label = probe.label
+        var foundMacro = false
+        var matchingPairedLabel: ArraySlice<UInt8>?
         var start = 0
         while start < bytes.count {
             var end = start
@@ -183,27 +220,21 @@ public final class VoicegroupLocator {
             let raw = bytes[start..<end]
             start = end + 1
             let text = raw[VoicegroupSource.contentBounds(raw)]
-            if isLabel {
-                if text.count >= symbol.count + 2, Self.equalPrefix(text, symbol),
-                    text[text.startIndex + symbol.count] == UInt8(58),
-                    text[text.startIndex + symbol.count + 1] == UInt8(58),
-                    text.count == symbol.count + 2 || VoicegroupSource.isSpace(text[text.startIndex + symbol.count + 2])
-                {
-                    return true
+            if Self.matchesLabel(text, label) {
+                return VoicegroupLocation(filePath: path, sectionLabel: AsmLine.text(label))
+            }
+            if case .legacy(_, let macro, let pairedLabel) = probe {
+                if matchingPairedLabel == nil, let pairedLabel, Self.matchesLabel(text, pairedLabel) {
+                    matchingPairedLabel = pairedLabel
                 }
-            } else if Self.matches(text, "voice_group ") {
-                var first = text.startIndex + 11
-                while first < text.endIndex && VoicegroupSource.isSpace(text[first]) { first += 1 }
-                var last = first
-                while last < text.endIndex && !VoicegroupSource.isSpace(text[last]) && text[last] != UInt8(44) {
-                    last += 1
+                if !foundMacro, let header = VoicegroupSource.header(in: text) {
+                    foundMacro = header.name.elementsEqual(macro)
                 }
-                let name = text[first..<last]
-                // C file_declares_voice_group matches the unprefixed declaration (2143–2147).
-                if name.count == symbol.count, Self.equalPrefix(name, symbol) { return true }
             }
         }
-        return false
+        guard foundMacro else { return nil }
+        // A matching label in the legacy macro's own file gives it a scoped location.
+        return VoicegroupLocation(filePath: path, sectionLabel: matchingPairedLabel.map(AsmLine.text) ?? "")
     }
 
     private func subdirectory(

@@ -582,6 +582,17 @@ ShellVoicegroupSupport {
         verify(waitForNative(function() { return controller.bankLoadName === originalBank }, 10000),
                "undo restores the assignment without undoing the import")
         compare(fileProbe.fileFingerprint(target), fileProbe.fileFingerprint(source))
+
+        const saveError = app.lastSaveError
+        mouseClick(findChild(panel, "vgNewVoicegroupButton"))
+        tryVerify(function() { return loader.item && loader.item.opened })
+        controller.importVoicegroupFile("file://" + source)
+        verify(waitForNative(function() {
+            return shellPresenter.statusText.startsWith("Voicegroup import failed:")
+                && shellPresenter.statusText.includes("already exists")
+        }, 5000), shellPresenter.statusText)
+        compare(app.lastSaveError, saveError)
+        compare(fileProbe.fileFingerprint(target), fileProbe.fileFingerprint(source))
     }
 
     function test_fileNewVoicegroupOpensSharedDialog() {

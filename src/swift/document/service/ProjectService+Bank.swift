@@ -69,52 +69,32 @@ extension ProjectService {
             synthDefinitions: synthDefinitions,
             canMintSynths: direct.synths.creatable(), defaults: defaults)
     }
-    /// Writes a per-file voicegroup, appends its hub include, then rescans
-    /// the project so the catalog publishes the new arg. Refusals throw.
-    /// `copyFromFile` is project-relative ("" for the dummy template).
+    /// Creates and registers a voicegroup. `copyFromFile` is project-relative or empty for the dummy template.
     public func createVoicegroup(
         name: String, copyFromFile: String,
         copySectionLabel: String
     ) async throws {
         let store = try requireStore()
-        guard Self.isValidVoicegroupName(name: name) else {
-            throw ProjectServiceError.operationFailed("Invalid voicegroup name: \(name).")
-        }
         do {
-            let args = try await store.voicegroupArgs()
-            guard !closed, self.store === store else { throw ProjectServiceError.serviceClosed }
-            guard !args.contains("_" + name) else {
-                throw ProjectServiceError.operationFailed("A voicegroup named \(name) already exists.")
-            }
-            let copyPath = copyFromFile.isEmpty ? "" : projectRoot + "/" + copyFromFile
-            try VoicegroupSource.createVoicegroup(
-                projectRoot: projectRoot, name: name,
-                copyFromFile: copyPath,
-                copySectionLabel: copySectionLabel)
-            try VoicegroupSource.appendIncludeLine(projectRoot: projectRoot, name: name)
-            try await store.refreshVoicegroupLocations()
-            guard !closed, self.store === store else { throw ProjectServiceError.serviceClosed }
+            try await store.createVoicegroup(name: name, copyFromFile: copyFromFile, copySectionLabel: copySectionLabel)
         } catch {
             throw projectFailure(error)
         }
     }
 
-    /// Imports a standalone file into the project without changing a song's voicegroup.
+    /// Imports a voicegroup file without changing a song's assignment.
     /// - Returns: The new project-relative include path.
     public func importVoicegroup(source: URL) async throws -> String {
         let store = try requireStore()
         do {
-            let path = try VoicegroupSource.importVoicegroup(projectRoot: projectRoot, source: source)
-            try await store.refreshVoicegroupLocations()
-            guard !closed, self.store === store else { throw ProjectServiceError.serviceClosed }
-            return path
+            return try await store.importVoicegroup(source: source)
         } catch {
             throw projectFailure(error)
         }
     }
 
     public nonisolated static func isValidVoicegroupName(name: String) -> Bool {
-        name.range(of: #"^[A-Za-z][A-Za-z0-9_]*$"#, options: .regularExpression) != nil
+        VoicegroupSource.isValidVoicegroupName(name: name)
     }
 
     /// Resolves a picker audition through the project's own loader.

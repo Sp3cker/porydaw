@@ -576,10 +576,8 @@ public final class KitStudioWorkflow: QmlUncreatable {
                     footprint.written[sample.name] = sample
                 }
                 if !footprint.owns(voicegroup: name) {
-                    try VoicegroupSource.createVoicegroup(
-                        projectRoot: root, name: name, copyFromFile: "", copySectionLabel: "")
-                    session.recordCreatedSubgroup(symbol: "voicegroup_" + name)
-                    try VoicegroupSource.appendIncludeLine(projectRoot: root, name: name)
+                    try await session.commitSplitStudioVoicegroup(name: name, projectRoot: root, service: service)
+                    guard self.isCurrent(window, service: service) else { return }
                     footprint.createdVoicegroups.insert(name)
                 }
                 if let edit {

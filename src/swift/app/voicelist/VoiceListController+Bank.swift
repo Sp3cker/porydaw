@@ -73,6 +73,7 @@ extension VoiceListController {
 
     @QtIgnored
     func releaseVoicegroup() {
+        cancelNewVoicegroup()
         stopSampleAudition()
         projectedVoicegroupValueRevision = nil
         if let voicegroupObserver { voicegroup?.removeObserver(voicegroupObserver) }

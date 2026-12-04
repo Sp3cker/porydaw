@@ -624,7 +624,7 @@ private func editingStoreKit(_ report: CheckReport) {
             let otherPath = root.appendingPathComponent("sound/voicegroups/fixture_other.inc").path
             try ProjectFileStore.write(
                 otherPath, data: Data("voice_group fixture_other\n\tvoice_keysplit_all fixture_drums_a\n".utf8))
-            try VoicegroupSource.appendIncludeLine(projectRoot: root.path, name: "fixture_other")
+            try VoicegroupSource.registerVoicegroup(projectRoot: root.path, name: "fixture_other")
             let store = try VoicegroupStore(projectRoot: root.path)
             let before = try store.loadBank(voicegroupArg: "_fixture_rich")
             let other = try store.loadBank(voicegroupArg: "_fixture_other")

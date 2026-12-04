@@ -11,6 +11,7 @@ add_library(PorydawVoicegroup STATIC
     VoiceDescriptor.swift
     VoiceValues.swift
     VoicegroupLocator.swift
+    VoicegroupRegistration.swift
     VoicegroupSource.swift
     VoicegroupSource+Create.swift
     VoiceEdits.swift

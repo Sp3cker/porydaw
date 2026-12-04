@@ -122,33 +122,11 @@ extension ProjectStore {
             problems.append(error.localizedDescription)
         }
         if !voicegroup.isEmpty {
-            do { try SongRegistration.deleteVoicegroup(root: projectRoot, name: voicegroup) } catch {
+            do { try VoicegroupSource.removeRegisteredVoicegroup(projectRoot: projectRoot, name: voicegroup) } catch {
                 problems.append(error.localizedDescription)
             }
         }
         if !problems.isEmpty { throw SongRegistrationError.failed(problems.joined(separator: "\n")) }
         _ = try await open()
-    }
-}
-
-extension SongRegistration {
-    static func deleteVoicegroup(root: String, name: String) throws {
-        let hub = root + "/sound/voice_groups.inc"
-        if var file = try? RegistrationLines(path: hub) {
-            let needle = "\"sound/voicegroups/\(name).inc\""
-            if let index = file.lines.indices.first(where: {
-                let text = file.text($0).trimmingCharacters(in: .whitespacesAndNewlines)
-                return text.hasPrefix(".include") && text.contains(needle)
-            }) {
-                file.remove(index)
-            }
-            try file.save(hub)
-        }
-        let path = root + "/sound/voicegroups/\(name).inc"
-        if ProjectFileStore.exists(path) {
-            do { try ProjectFileStore.remove(path) } catch {
-                throw SongRegistrationError.failed("Cannot delete \(path)")
-            }
-        }
     }
 }

@@ -13,12 +13,25 @@ extension ProjectStore {
         return adoptBankLease(view: try store.loadBank(voicegroupArg: voicegroupArg))
     }
 
-    /// Refreshes resource discovery without replacing loaded banks or their edits.
-    public func refreshVoicegroupLocations() throws {
+    /// Creates and registers a bank, then refreshes discovery without replacing live banks.
+    public func createVoicegroup(name: String, copyFromFile: String, copySectionLabel: String) throws {
         guard let store = voicegroupStore else {
             throw VoicegroupStoreError.operationFailed("Project is not open.")
         }
+        let copyPath = copyFromFile.isEmpty ? "" : projectRoot + "/" + copyFromFile
+        try VoicegroupSource.createVoicegroup(
+            projectRoot: projectRoot, name: name, copyFromFile: copyPath, copySectionLabel: copySectionLabel)
         store.refreshLocations()
+    }
+
+    /// Imports a file and refreshes bank discovery before another store operation can run.
+    public func importVoicegroup(source: URL) throws -> String {
+        guard let store = voicegroupStore else {
+            throw VoicegroupStoreError.operationFailed("Project is not open.")
+        }
+        let path = try VoicegroupSource.importVoicegroup(projectRoot: projectRoot, source: source)
+        store.refreshLocations()
+        return path
     }
 
     /// Restores one loaded bank from disk without losing other groups' staged edits.

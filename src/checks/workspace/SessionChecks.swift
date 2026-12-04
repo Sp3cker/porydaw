@@ -405,7 +405,7 @@ private func kitHistoryChecks(_ report: CheckReport, fixtureRoot: String) {
             ] + Array(repeating: kitBlankChildLine, count: 126)
         try ("voice_group history_kit\n" + childLines.joined(separator: "\n") + "\n")
             .write(toFile: childPath, atomically: true, encoding: .utf8)
-        try VoicegroupSource.appendIncludeLine(projectRoot: root, name: "history_kit")
+        try VoicegroupSource.registerVoicegroup(projectRoot: root, name: "history_kit")
         try """
         .align 2
         voice_group test_vg

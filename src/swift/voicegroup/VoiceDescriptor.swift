@@ -61,6 +61,7 @@ public struct VoicegroupText: Sendable {
             start = end + 1
             let text = raw[VoicegroupSource.contentBounds(raw)]
             if text.isEmpty { continue }
+            let wasActive = active
             if !active {
                 let labelCount = sectionLabel.utf8.count
                 guard text.count >= labelCount + 2,
@@ -71,17 +72,19 @@ public struct VoicegroupText: Sendable {
                 else { continue }
                 active = true
             }
-            if monolithic && consumed > 0
-                && (VoicegroupSource.hasSectionLabelSeparator(text)
-                    || AsmLine.hasPrefix(text, VoicegroupSource.alignPrefix))
+            if monolithic && wasActive
+                && (consumed > 0
+                    ? VoicegroupSource.hasSectionLabelSeparator(text)
+                        || AsmLine.hasPrefix(text, VoicegroupSource.alignPrefix)
+                    : VoicegroupSource.sectionLabel(in: text) != nil)
             {
                 if !contiguousFill { break }
                 continuation = true
             }
             do {
-                if AsmLine.hasPrefix(text, VoicegroupSource.headerPrefix) {
+                if let header = VoicegroupSource.header(in: text) {
                     if continuation || noSubRecurse { break }
-                    if let index = try VoicegroupSource.headerStartingSlot(text) { slot = index }
+                    if let index = try header.startingSlot() { slot = index }
                     continue
                 }
                 var macro: VoiceMacroSpec?

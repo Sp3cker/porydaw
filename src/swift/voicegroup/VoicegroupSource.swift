@@ -77,7 +77,9 @@ public final class VoicegroupSource {
         }
         for path in probes where ProjectFileStore.exists(path) {
             guard let bytes = try? ProjectFileStore.read(path) else { continue }
-            switch select(path: path, declarations: Self.declarations(in: [UInt8](bytes)), symbol: symbol) {
+            switch select(
+                path: path, content: [UInt8](bytes), symbol: symbol, matchesFilename: !indices.contains(path)
+            ) {
             case .found: return reload(error: &error)
             case .invalid(let diagnostic): error = diagnostic; return false
             case .absent: break
@@ -94,7 +96,7 @@ public final class VoicegroupSource {
             guard let bytes = try? ProjectFileStore.read(path) else { continue }
             let content = [UInt8](bytes)
             if !needle.isEmpty && !Self.contains(content, needle) { continue }
-            switch select(path: path, declarations: Self.declarations(in: content), symbol: symbol) {
+            switch select(path: path, content: content, symbol: symbol) {
             case .found: return reload(error: &error)
             case .invalid(let diagnostic): error = diagnostic; return false
             case .absent: break
@@ -192,6 +194,24 @@ public final class VoicegroupSource {
         var isLabel: Bool
     }
 
+    struct Header {
+        let arguments: ArraySlice<UInt8>
+
+        var name: ArraySlice<UInt8> {
+            var end = arguments.startIndex
+            while end < arguments.endIndex, !isSpace(arguments[end]), arguments[end] != 44 { end += 1 }
+            return arguments[..<end]
+        }
+
+        func startingSlot() throws -> Int? {
+            var rest = arguments
+            guard try extractSymbolBytes(&rest, comma: true) != nil,
+                let slot = nextInteger(&rest), (1..<128).contains(slot)
+            else { return nil }
+            return slot
+        }
+    }
+
     private struct ParsedSource {
         var lines: [SourceLine]
         var slotToLine: [Int]
@@ -201,17 +221,29 @@ public final class VoicegroupSource {
     }
 
     static let alignPrefix = Array(".align".utf8)
-    static let headerPrefix = Array("voice_group ".utf8)
+    private static let headerWord = Array("voice_group".utf8)
+    private static let bankPrefix = Array("voicegroup".utf8)
     static let cryReversePrefix = Array("cry_reverse ".utf8)
     static let cryPrefix = Array("cry ".utf8)
 
-    private func select(path: String, declarations: [Declaration], symbol: String) -> Selection {
+    private func select(
+        path: String, content: [UInt8], symbol: String, matchesFilename: Bool = false
+    ) -> Selection {
+        let declarations = Self.declarations(in: content)
         guard let declaration = declarations.first(where: { $0.symbol == symbol }) else { return .absent }
         var editorDeclarations = 0
         for candidate in declarations where !candidate.isLabel || candidate.symbol.hasPrefix("voicegroup") {
             editorDeclarations += 1
         }
-        if editorDeclarations > 1 {
+        var needsSection = editorDeclarations > 1
+        if needsSection && matchesFilename,
+            let roots = try? Self.importDeclarations(in: content),
+            roots.count == 1, roots[0].symbol == symbol
+        {
+            // The filename probe loaded a standalone bank, even if it has both an explicit label and a header.
+            needsSection = false
+        }
+        if needsSection {
             guard declaration.isLabel else {
                 return .invalid(
                     "\(path) declares \(symbol) with the voice_group macro inside a multi-voicegroup file — not an editable layout."
@@ -227,27 +259,88 @@ public final class VoicegroupSource {
         return .found
     }
 
-    static func declarations(in content: [UInt8]) -> [Declaration] {
-        var found: [Declaration] = []
-        for raw in splitLines(content).lines {
-            let text = raw[contentBounds(raw)]
-            let header = headerPrefix.dropLast()
-            if text.starts(with: header),
-                text.count == header.count || isSpace(text[text.startIndex + header.count])
-            {
-                let name = text.dropFirst(header.count).drop(while: isSpace)
-                    .prefix { (byte: UInt8) -> Bool in !isSpace(byte) && byte != UInt8(44) }
-                if !name.isEmpty {
-                    found.append(.init(symbol: "voicegroup_" + String(decoding: name, as: UTF8.self), isLabel: false))
-                }
-            } else if let colon = text.firstIndex(of: 58), colon > text.startIndex,
-                colon + 1 < text.endIndex, text[colon + 1] == 58,
-                colon + 2 == text.endIndex || isSpace(text[colon + 2])
-            {
-                found.append(.init(symbol: String(decoding: text[..<colon], as: UTF8.self), isLabel: true))
-            }
+    static func header(in text: ArraySlice<UInt8>) -> Header? {
+        guard AsmLine.hasPrefix(text, headerWord) else { return nil }
+        var start = text.startIndex + headerWord.count
+        guard start == text.endIndex || isSpace(text[start]) else { return nil }
+        while start < text.endIndex && isSpace(text[start]) { start += 1 }
+        return Header(arguments: text[start...])
+    }
+
+    static func sectionLabel(in text: ArraySlice<UInt8>) -> ArraySlice<UInt8>? {
+        guard let colon = text.firstIndex(of: 58), colon > text.startIndex,
+            colon + 1 < text.endIndex, text[colon + 1] == 58,
+            colon + 2 == text.endIndex || isSpace(text[colon + 2])
+        else { return nil }
+        return text[..<colon]
+    }
+
+    private static func declaration(on text: ArraySlice<UInt8>) -> Declaration? {
+        if let header = header(in: text) {
+            let name = header.name
+            guard !name.isEmpty else { return nil }
+            return .init(symbol: "voicegroup_" + AsmLine.text(name), isLabel: false)
         }
-        return found
+        guard let label = sectionLabel(in: text) else { return nil }
+        return .init(symbol: AsmLine.text(label), isLabel: true)
+    }
+
+    static func declarations(in content: [UInt8]) -> [Declaration] {
+        splitLines(content).lines.compactMap { declaration(on: $0[contentBounds($0)]) }
+    }
+
+    /// Import requires unique bank roots and a selectable label for every section of an aggregate.
+    static func importDeclarations(in content: [UInt8]) throws -> [Declaration] {
+        var roots: [Declaration] = []
+        var seen: Set<String> = []
+        var adjacentLabel: ArraySlice<UInt8>?
+        var start = 0
+        while start < content.count {
+            var end = start
+            while end < content.count && content[end] != 10 { end += 1 }
+            let raw = content[start..<end]
+            start = end + 1
+            let text = raw[contentBounds(raw)]
+            if text.isEmpty { continue }
+            let priorLabel = adjacentLabel
+            adjacentLabel = nil
+
+            let declaration: Declaration
+            if let header = header(in: text) {
+                let name = header.name
+                let suffix = header.arguments[name.endIndex...].drop(while: isSpace)
+                guard !name.isEmpty, name.count < 256 - bankPrefix.count - 1,
+                    name.allSatisfy(AsmLine.isWord), suffix.isEmpty || suffix.first == 44
+                else { throw VoicegroupCreateError(message: "Invalid voice_group declaration.") }
+                let symbol = "voicegroup_" + AsmLine.text(name)
+                if let priorLabel {
+                    guard priorLabel.elementsEqual(symbol.utf8) else {
+                        throw VoicegroupCreateError(
+                            message: "\(AsmLine.text(priorLabel)) does not match the \(symbol) voice_group declaration."
+                        )
+                    }
+                    continue
+                }
+                declaration = .init(symbol: symbol, isLabel: false)
+            } else if let label = sectionLabel(in: text), !label.contains(where: isSpace) {
+                adjacentLabel = label
+                guard AsmLine.hasPrefix(label, bankPrefix) else { continue }
+                guard label.count > bankPrefix.count, label.count < 256, label.allSatisfy(AsmLine.isWord) else {
+                    throw VoicegroupCreateError(message: "Invalid voicegroup label.")
+                }
+                declaration = .init(symbol: AsmLine.text(label), isLabel: true)
+            } else {
+                continue
+            }
+            guard seen.insert(declaration.symbol).inserted else {
+                throw VoicegroupCreateError(message: "Duplicate voicegroup declaration: \(declaration.symbol).")
+            }
+            roots.append(declaration)
+        }
+        if roots.count > 1, roots.contains(where: { !$0.isLabel }) {
+            throw VoicegroupCreateError(message: "Multiple voicegroups in one file require a label for every bank.")
+        }
+        return roots
     }
 
     /// Canonical declaration labels, using the source grammar's macro and label rules.
@@ -262,9 +355,7 @@ public final class VoicegroupSource {
         var pendingLabel: String?
         for (index, raw) in lines.enumerated() {
             let text = raw[contentBounds(raw)]
-            if text.starts(with: headerPrefix.dropLast()) || hasSectionLabelSeparator(text),
-                let declaration = declarations(in: raw).first
-            {
+            if let declaration = declaration(on: text) {
                 if !declaration.isLabel, let label = pendingLabel {
                     atLine[index] = label
                 } else {
@@ -401,26 +492,28 @@ public final class VoicegroupSource {
         for (index, raw) in split.lines.enumerated() {
             var line = SourceLine(raw: raw)
             let bounds = Self.contentBounds(raw)
-            let text = Array(raw[bounds])
+            let text = raw[bounds]
             defer { parsed.lines.append(line) }
             if text.isEmpty { continue }
+            let wasActive = active
             if !active {
                 guard text.starts(with: marker),
-                    text.count == marker.count || Self.isSpace(text[marker.count])
+                    text.count == marker.count || Self.isSpace(text[text.startIndex + marker.count])
                 else { continue }
                 active = true
                 parsed.sectionBegin = index
             }
-            line.isSectionBoundary =
-                Self.hasSectionLabelSeparator(text[...]) || text.starts(with: Self.alignPrefix)
-            if !done && isMonolithic && voices > 0 && line.isSectionBoundary {
+            line.isSectionBoundary = Self.hasSectionLabelSeparator(text) || AsmLine.hasPrefix(text, Self.alignPrefix)
+            if !done && isMonolithic && wasActive
+                && (voices > 0 ? line.isSectionBoundary : Self.sectionLabel(in: text) != nil)
+            {
                 done = true
                 parsed.sectionEnd = index
             }
-            if text.starts(with: Self.headerPrefix) {
+            if let header = Self.header(in: text) {
                 line.kind = .header
                 do {
-                    line.startingSlot = try Self.headerStartingSlot(text[...])
+                    line.startingSlot = try header.startingSlot()
                 } catch {
                     line.hardFailure = "voice_group symbol is overlong"
                 }
@@ -440,7 +533,7 @@ public final class VoicegroupSource {
             }
             do {
                 if let definition = matchedMacro {
-                    let argumentStart = definition.prefix.count
+                    let argumentStart = text.startIndex + definition.prefix.count
                     line.indent = Array(raw[..<bounds.lowerBound])
                     line.macroText = Array(text[..<argumentStart])
                     line.tail = Array(raw[bounds.upperBound...])
@@ -452,7 +545,8 @@ public final class VoicegroupSource {
                         line.kind = .broken
                     }
                 } else {
-                    var arguments = text[(reverseCry ? Self.cryReversePrefix.count : Self.cryPrefix.count)...]
+                    let prefixCount = reverseCry ? Self.cryReversePrefix.count : Self.cryPrefix.count
+                    var arguments = text[(text.startIndex + prefixCount)...]
                     if let symbol = try Self.extractSymbol(&arguments, comma: false) {
                         line.kind = .readOnlyVoice
                         line.voice.symbol = symbol
@@ -586,14 +680,6 @@ public final class VoicegroupSource {
     }
 
     static func isSpace(_ byte: UInt8) -> Bool { byte == 32 || (byte >= 9 && byte <= 13) }
-
-    static func headerStartingSlot(_ text: ArraySlice<UInt8>) throws -> Int? {
-        var arguments = text[(text.startIndex + 12)...]
-        guard try extractSymbolBytes(&arguments, comma: true) != nil,
-            let slot = nextInteger(&arguments), (1..<128).contains(slot)
-        else { return nil }
-        return slot
-    }
 
     static func contentBounds(_ raw: ArraySlice<UInt8>) -> Range<Int> {
         let bytes = raw.span
